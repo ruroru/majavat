@@ -1,11 +1,11 @@
 (ns benchmark-test
   (:require [clojure.test :refer [deftest]]
             [jj.majavat :as majavat]
+            [jj.majavat.renderer :as renderer]
             [selmer.parser :as selmer]
 
             [hiccup.page :as page])
   (:import (java.io  OutputStream)
-           (jj.majavat.renderer InputStreamRenderer)
            (jj.majavat.stream SequentialByteArrayInputStream)))
 
 (def pre-render-context {
@@ -90,7 +90,7 @@
         (render-fn pre-render-context)))))
 
 (deftest test-majavat-is
-  (let [render-fn (majavat/build-renderer "majavat.template" {:renderer (InputStreamRenderer.)})
+  (let [render-fn (majavat/build-renderer "majavat.template" {:renderer (renderer/->InputStreamRenderer)})
         null-output-stream (OutputStream/nullOutputStream)]
     (println (str "\nMajavat - InputStream rendering " iterations " times:"))
     (time

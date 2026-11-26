@@ -7,9 +7,10 @@
   :dependencies [[org.clojure/clojure "1.12.6"]
                  [org.clojure/tools.logging "1.3.1"]]
 
-  :deploy-repositories [["clojars" {:url      "https://repo.clojars.org"
-                                    :username :env/clojars_user
-                                    :password :env/clojars_pass}]]
+  :deploy-repositories [["clojars" {:url           "https://repo.clojars.org"
+                                    :username      :env/clojars_user
+                                    :password      :env/clojars_pass
+                                    :sign-releases false}]]
   :java-source-paths ["java-src"]
   :javac-options ["--release" "17"]
 

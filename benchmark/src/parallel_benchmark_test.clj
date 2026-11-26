@@ -1,11 +1,11 @@
 (ns parallel-benchmark-test
   (:require [clojure.test :refer [deftest]]
             [jj.majavat :as majavat]
+            [jj.majavat.renderer :as renderer]
             [selmer.parser :as selmer]
             [hiccup.page :as page])
   (:import (java.io OutputStream)
-           (java.util.concurrent Executors CountDownLatch)
-           (jj.majavat.renderer InputStreamRenderer)
+           (java.util.concurrent Callable CountDownLatch ExecutorService Executors Future)
            (jj.majavat.stream SequentialByteArrayInputStream)))
 
 (def pre-render-context
@@ -66,147 +66,102 @@
      [:footer
       [:p (str "© " current-year " . All Rights Reserved.")]]]))
 
+(defn- platform-executor [thread-count]
+  (Executors/newFixedThreadPool (int thread-count)))
+
+(def ^:private virtual-executor
+  "Virtual-thread executor factory, or nil when the JVM has no virtual threads (< 21)."
+  (when-let [m (try (.getMethod Executors "newVirtualThreadPerTaskExecutor" (make-array Class 0))
+                    (catch NoSuchMethodException _ nil))]
+    (fn [_thread-count] (.invoke ^java.lang.reflect.Method m nil (object-array 0)))))
+
 (defn run-parallel
-  "Runs work-fn total-iterations times across thread-count threads.
-   Returns elapsed wall-clock time in milliseconds."
-  [thread-count total-iterations work-fn]
-  (let [executor (Executors/newFixedThreadPool thread-count)
+  "Runs work-fn total-iterations times across thread-count threads from
+   executor-fn. Rethrows the first task failure. Returns elapsed wall-clock ms."
+  [executor-fn thread-count total-iterations work-fn]
+  (let [^ExecutorService executor (executor-fn thread-count)
         per-thread (quot total-iterations thread-count)
-        done-latch (CountDownLatch. thread-count)
         start-latch (CountDownLatch. 1)]
     (try
-      (dotimes [_ thread-count]
-        (.submit executor
-                 ^Runnable
-                 (fn []
-                   (.await start-latch)
-                   (try
-                     (dotimes [_ per-thread]
-                       (work-fn))
-                     (finally
-                       (.countDown done-latch))))))
-      (let [start (System/nanoTime)]
+      (let [futures (mapv (fn [_]
+                            (.submit executor
+                                     ^Callable
+                                     (fn []
+                                       (.await start-latch)
+                                       (dotimes [_ per-thread]
+                                         (work-fn)))))
+                          (range thread-count))
+            start (System/nanoTime)]
         (.countDown start-latch)
-        (.await done-latch)
+        (run! #(.get ^Future %) futures)
         (/ (- (System/nanoTime) start) 1e6))
       (finally
         (.shutdown executor)))))
-
-
-(defn runv-virtual-parallel
-  "Runs work-fn total-iterations times across thread-count threads.
-   Returns elapsed wall-clock time in milliseconds."
-  [thread-count total-iterations work-fn]
-  (let [executor (Executors/newFixedThreadPool thread-count)
-        per-thread (quot total-iterations thread-count)
-        done-latch (CountDownLatch. thread-count)
-        start-latch (CountDownLatch. 1)]
-    (try
-      (dotimes [_ thread-count]
-        (.submit executor
-                 ^Runnable
-                 (fn []
-                   (.await start-latch)
-                   (try
-                     (dotimes [_ per-thread]
-                       (work-fn))
-                     (finally
-                       (.countDown done-latch))))))
-      (let [start (System/nanoTime)]
-        (.countDown start-latch)
-        (.await done-latch)
-        (/ (- (System/nanoTime) start) 1e6))
-      (finally
-        (.shutdown executor)))))
-(defn sleep []
-  (Thread/sleep 1000))
 
 (defn benchmark-engine
-  "Runs work-fn at each thread count and prints a comparison table."
-  [engine-name work-fn]
-  (println (format "\n=== %s (%,d total iterations) ===" engine-name iterations))
-  (println (format "  %-10s %-15s %-15s %-10s" "Threads" "Time (ms)" "Ops/sec" "Speedup"))
-  (println (str "  " (apply str (repeat 55 \-))))
-  ;; JIT warmup
-  (run-parallel 1 warmup-iterations work-fn)
-  (sleep)
-  (let [baseline (atom nil)]
-    (doseq [threads thread-counts]
-      (let [elapsed-ms (run-parallel threads iterations work-fn)
-            ops-per-sec (/ iterations (/ elapsed-ms 1000.0))]
-        (when (= threads 1) (reset! baseline elapsed-ms))
-        (println (format "  %-10d %-15.2f %-15.0f %.2fx"
-                         threads
-                         elapsed-ms
-                         ops-per-sec
-                         (double (/ @baseline elapsed-ms))))))))
+  "Runs work-fn at each thread count and prints a comparison table.
+   executor-fn builds the executor for a thread count; nil skips the run."
+  ([engine-name work-fn] (benchmark-engine engine-name platform-executor work-fn))
+  ([engine-name executor-fn work-fn]
+   (println (format "\n=== %s (%,d total iterations) ===" engine-name iterations))
+   (if-not executor-fn
+     (println "  skipped: virtual threads need Java 21+")
+     (do
+       (println (format "  %-10s %-15s %-15s %-10s" "Threads" "Time (ms)" "Ops/sec" "Speedup"))
+       (println (str "  " (apply str (repeat 55 \-))))
+       ;; JIT warmup
+       (run-parallel executor-fn 1 warmup-iterations work-fn)
+       (Thread/sleep 1000)
+       (let [baseline (atom nil)]
+         (doseq [threads thread-counts]
+           (let [elapsed-ms (run-parallel executor-fn threads iterations work-fn)
+                 ops-per-sec (/ iterations (/ elapsed-ms 1000.0))]
+             (when (= threads 1) (reset! baseline elapsed-ms))
+             (println (format "  %-10d %-15.2f %-15.0f %.2fx"
+                              threads
+                              elapsed-ms
+                              ops-per-sec
+                              (double (/ @baseline elapsed-ms)))))))))))
 
+(defn- majavat-string-fn []
+  (let [render-fn (majavat/build-renderer "majavat.template")]
+    (fn [] (render-fn pre-render-context))))
 
+(defn- majavat-is-fn []
+  (let [render-fn (majavat/build-renderer "majavat.template"
+                                          {:renderer (renderer/->InputStreamRenderer)})
+        null-output-stream (OutputStream/nullOutputStream)]
+    (fn []
+      (.transferTo ^SequentialByteArrayInputStream
+                   (render-fn pre-render-context)
+                   null-output-stream))))
 
-(defn benchmark-virtual-engine
-  "Runs work-fn at each thread count and prints a comparison table."
-  [engine-name work-fn]
-  (println (format "\n=== %s (%,d total iterations) ===" engine-name iterations))
-  (println (format "  %-10s %-15s %-15s %-10s" "Threads" "Time (ms)" "Ops/sec" "Speedup"))
-  (println (str "  " (apply str (repeat 55 \-))))
-  ;; JIT warmup
-  (runv-virtual-parallel 1 warmup-iterations work-fn)
-  (sleep)
-  (let [baseline (atom nil)]
-    (doseq [threads thread-counts]
-      (let [elapsed-ms (runv-virtual-parallel threads iterations work-fn)
-            ops-per-sec (/ iterations (/ elapsed-ms 1000.0))]
-        (when (= threads 1) (reset! baseline elapsed-ms))
-        (println (format "  %-10d %-15.2f %-15.0f %.2fx"
-                         threads
-                         elapsed-ms
-                         ops-per-sec
-                         (double (/ @baseline elapsed-ms))))))))
+(defn- selmer-fn []
+  (selmer/render-file "selmer.template" pre-render-context))
+
+(defn- hiccup-fn []
+  (hiccup-template pre-render-context))
 
 (deftest test-majavat-parallel
-  (let [render-fn (majavat/build-renderer "majavat.template")]
-    (benchmark-engine "Majavat - String"
-                      (fn [] (render-fn pre-render-context)))))
+  (benchmark-engine "Majavat - String" (majavat-string-fn)))
 
 (deftest test-majavat-is-parallel
-  (let [render-fn (majavat/build-renderer "majavat.template"
-                                          {:renderer (InputStreamRenderer.)})
-        null-output-stream (OutputStream/nullOutputStream)]
-    (benchmark-engine "Majavat - InputStream"
-                      (fn []
-                        (.transferTo ^SequentialByteArrayInputStream
-                                     (render-fn pre-render-context)
-                                     null-output-stream)))))
-
+  (benchmark-engine "Majavat - InputStream" (majavat-is-fn)))
 
 (deftest test-v-thread-majavat-parallel
-  (let [render-fn (majavat/build-renderer "majavat.template")]
-    (benchmark-virtual-engine "Majavat - String - virtual thread"
-                              (fn [] (render-fn pre-render-context)))))
+  (benchmark-engine "Majavat - String - virtual threads" virtual-executor (majavat-string-fn)))
 
 (deftest test-v-thread-majavat-is-parallel
-  (let [render-fn (majavat/build-renderer "majavat.template"
-                                          {:renderer (InputStreamRenderer.)})
-        null-output-stream (OutputStream/nullOutputStream)]
-    (benchmark-virtual-engine "Majavat - InputStream - virtual thread"
-                              (fn []
-                                (.transferTo ^SequentialByteArrayInputStream
-                                             (render-fn pre-render-context)
-                                             null-output-stream)))))
-
+  (benchmark-engine "Majavat - InputStream - virtual threads" virtual-executor (majavat-is-fn)))
 
 (deftest test-selmer-parallel
-  (benchmark-engine "Selmer"
-                    (fn [] (selmer/render-file "selmer.template" pre-render-context))))
+  (benchmark-engine "Selmer" selmer-fn))
 
 (deftest test-v-threads-selmer-parallel
-  (benchmark-virtual-engine "Selmer - virtual-threads"
-                    (fn [] (selmer/render-file "selmer.template" pre-render-context))))
+  (benchmark-engine "Selmer - virtual threads" virtual-executor selmer-fn))
 
 (deftest test-hiccup-parallel
-  (benchmark-engine "Hiccup"
-                    (fn [] (hiccup-template pre-render-context))))
+  (benchmark-engine "Hiccup" hiccup-fn))
 
 (deftest test-v-threads-hiccup-parallel
-  (benchmark-virtual-engine "Hiccup - virtual threads"
-                    (fn [] (hiccup-template pre-render-context))))
+  (benchmark-engine "Hiccup - virtual threads" virtual-executor hiccup-fn))
