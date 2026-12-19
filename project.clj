@@ -16,11 +16,11 @@
 
   :profiles {:benchmark {:source-paths   ["benchmark/src"]
                          :resource-paths ["benchmark/resources"]
-                         :dependencies   [[selmer "1.13.5"]
+                         :dependencies   [[selmer "1.13.6"]
                                           [hiccup "2.0.0"]]}
              :gc-load   {:source-paths   ["benchmark/src"]
                          :resource-paths ["benchmark/resources"]
-                         :dependencies   [[selmer "1.13.5"]
+                         :dependencies   [[selmer "1.13.6"]
                                           [hiccup "2.0.0"]]
                          :jvm-opts       ["-Xms16g" "-Xmx16g"
                                           "-XX:+UnlockExperimentalVMOptions"
@@ -28,7 +28,7 @@
                                           "-XX:+ExitOnOutOfMemoryError"]}
              :gc-time   {:source-paths   ["benchmark/src"]
                          :resource-paths ["benchmark/resources"]
-                         :dependencies   [[selmer "1.13.5"]
+                         :dependencies   [[selmer "1.13.6"]
                                           [hiccup "2.0.0"]]}
              :test      {:global-vars    {*warn-on-reflection* true}
                          :dependencies   [[ch.qos.logback/logback-classic "1.6.10"]
